@@ -1,22 +1,29 @@
-// Second-Wave Creator-Flow Momentum: a deterministic paper-trading bot for the
-// pump.fun bonding-curve replay (agent-fun/replay/v2).
+// Flushed-Bundle Second-Wave Pyramid: a deterministic paper-trading bot for
+// the pump.fun bonding-curve replay (agent-fun/replay/v2).
 //
 // How it trades, in one paragraph: every coin's tape is watched from its
-// CreateEvent. A coin becomes a buy candidate only when its recent tape shows
-// broad, accelerating buy flow (several distinct buyers, no single wallet
-// dominating, net SOL flowing in faster in the newer half of the window) AND
-// its creator has not sold. Two entry shapes are taken: fresh momentum near
-// the window high, and the second wave — a coin that already ran, pulled back
-// at least 10% from its high, then reclaimed the high on fresh inflow; the
-// second wave gets the bigger stake because the first spike's bundle dump has
-// already happened. Buys start small and pyramid into strength in small
-// orders per batch, sized by the curve's real SOL depth. Exits are layered:
-// a hard stop against cost, a tranche take-profit, a trailing stop armed
-// after real gains, a flow-fade exit, an instant exit when the creator sells,
-// and time/staleness limits. Cheap guardrail probes on deep, quiet curves
-// keep the count of round-tripped coins safely above the minimum bar, and a
-// drawdown governor halves stakes, then stops new entries, long before the
-// drawdown guardrail could bind.
+// CreateEvent, but no coin is bought in its first 40 slots — launch spikes
+// that young are mostly bundle flow that dumps on the next buyer. After
+// that, a coin becomes a buy candidate when its recent tape shows broad,
+// accelerating buy flow (several distinct buyers, no single wallet
+// dominating, net SOL flowing in faster in the newer half of the window)
+// and its creator has not sold. Three entry shapes are taken: fresh
+// momentum near the window high; the second wave — a coin that ran, pulled
+// back at least 10%, then reclaimed its high on fresh inflow; and the
+// flush — a coin whose run reached at least 12 SOL of real reserve, then
+// flushed to at most 55% of its high price, then bounced at least 12% off
+// the flush low on broad short-window buying (the bundle has left, the
+// cap table is surging back). Wave and flush entries get the bigger stake.
+// Buys start small and pyramid into strength, sized by the curve's real
+// SOL depth. Exits are built to ride graduations: a hard stop against
+// cost, a small tranche take-profit at +150%, a wide 35% trailing stop
+// armed at +80%, a flow-fade exit, an instant exit when the creator
+// sells, and time/staleness limits. Cheap guardrail probes on deep, quiet
+// curves keep the round-tripped coin count above the minimum bar — main
+// entries are capped at three open positions until 24 coins have round
+// tripped, and the weakest position is cut to free a probe slot if the
+// pace falls behind. A drawdown governor throttles stakes from 5%
+// drawdown and stops new entries at 15%, far inside the 50% guardrail.
 //
 // Determinism: the strategy is a pure function of the hello and the batches
 // it is fed. It never reads a clock, the environment, or a random source;
@@ -128,6 +135,20 @@ export interface Params {
   floodCreates: number;
   /** Entry-bar multiplier while flooding (applied to minNetSol and buyers). */
   floodMul: number;
+  /** Flush sleeve: price at most this share of the high arms a flush entry. */
+  flushDepth: number;
+  /** Flush sleeve: the run before the flush must have reached this real SOL. */
+  flushMinHiRq: number;
+  /** Flush sleeve: bounce off the flush low required to enter. */
+  flushBounce: number;
+  /** Flush sleeve: short-window net inflow (SOL) required to enter. */
+  flushMinNetSol: number;
+  /** Flush sleeve: distinct short-window buyers required to enter. */
+  flushMinBuyers: number;
+  /** Flush sleeve: stake multiplier. */
+  flushStakeMul: number;
+  /** Flush sleeve: oldest coin age for a flush entry. */
+  flushMaxAge: number;
 }
 
 export const DEFAULT_PARAMS: Params = {
@@ -146,7 +167,7 @@ export const DEFAULT_PARAMS: Params = {
   waveStakeMul: 1.4,
   minRqSol: 4,
   maxRqSol: 70,
-  minAge: 8,
+  minAge: 40,
   maxAge: 1500,
   minRqGrowth: 0.2,
   dipMin: 0.08,
@@ -161,10 +182,10 @@ export const DEFAULT_PARAMS: Params = {
   minBuySol: 0.02,
   buySlipBps: 200,
   stopLoss: 0.15,
-  tpGain: 0.8,
-  tpPart: 0.7,
-  trailArm: 0.6,
-  trail: 0.25,
+  tpGain: 1.5,
+  tpPart: 0.3,
+  trailArm: 0.8,
+  trail: 0.35,
   fadeNetSol: 0.35,
   bigSellShare: 0.1,
   creatorSellSol: 0.05,
@@ -174,19 +195,26 @@ export const DEFAULT_PARAMS: Params = {
   maxEntries: 3,
   maxMain: 4,
   maxExposureSol: 5.0,
-  ddHalf: 0.025,
-  ddStop: 0.05,
-  ddResumeScale: 0,
-  ddHardStop: 0.05,
+  ddHalf: 0.05,
+  ddStop: 0.09,
+  ddResumeScale: 0.4,
+  ddHardStop: 0.15,
   ddFlatten: 0.28,
-  targetCoins: 30,
-  paceSecs: 18000,
+  targetCoins: 34,
+  paceSecs: 10800,
   probeSol: 0.012,
-  probeMinRqSol: 15,
-  probeMinTrades: 40,
+  probeMinRqSol: 12,
+  probeMinTrades: 25,
   windowSecs: 21600,
   floodCreates: 18,
   floodMul: 1.5,
+  flushDepth: 0.55,
+  flushMinHiRq: 12,
+  flushBounce: 1.12,
+  flushMinNetSol: 0.5,
+  flushMinBuyers: 5,
+  flushStakeMul: 1.5,
+  flushMaxAge: 3000,
 };
 
 const SOL = 1e9;
@@ -207,6 +235,8 @@ interface Coin {
   creator: string;
   tape: TapeEntry[];
   hiPrice: number;
+  hiRq: number;
+  flushLow: number;
   sawPullback: boolean;
   creatorSold: boolean;
   creatorSoldSlot: number;
@@ -271,6 +301,8 @@ export function createStrategy(p: Params) {
         creator: '',
         tape: [],
         hiPrice: 0,
+        hiRq: 0,
+        flushLow: 0,
         sawPullback: false,
         creatorSold: false,
         creatorSoldSlot: -1,
@@ -414,6 +446,11 @@ export function createStrategy(p: Params) {
         c.lastTradeSlot = e.slot;
         if (price > c.hiPrice) c.hiPrice = price;
         else if (c.hiPrice > 0 && price <= c.hiPrice * (1 - p.pullback)) c.sawPullback = true;
+        const rqNow = Number(e.real_quote_reserves) / SOL;
+        if (rqNow > c.hiRq) c.hiRq = rqNow;
+        if (c.hiPrice > 0 && price <= c.hiPrice * p.flushDepth) {
+          if (c.flushLow === 0 || price < c.flushLow) c.flushLow = price;
+        }
         if (!e.is_buy && c.creator !== '' && e.user === c.creator && sol >= p.creatorSellSol) {
           c.creatorSold = true;
           c.creatorSoldSlot = e.slot;
@@ -641,8 +678,13 @@ export function createStrategy(p: Params) {
         if (s.priceNow <= 0 || s.priceStart <= 0) continue;
         const up = s.priceNow / s.priceStart - 1;
         const sellRatio = s.buySol > 0 ? s.sellSol / s.buySol : 1;
-        if (sellRatio > p.maxSellRatio) continue;
-        if (s.maxShare > p.maxBuyerShare) continue;
+        const shortPre = stats(c, slot, p.shortWindow);
+        const flushPre =
+          c.flushLow > 0 && c.hiRq >= p.flushMinHiRq && slot - c.createdSlot <= p.flushMaxAge &&
+          s.priceNow >= c.flushLow * p.flushBounce && s.priceNow <= c.hiPrice * 0.85 &&
+          shortPre.net >= p.flushMinNetSol && shortPre.buyers >= p.flushMinBuyers && shortPre.maxShare <= 0.4;
+        if (sellRatio > p.maxSellRatio && !flushPre) continue;
+        if (s.maxShare > p.maxBuyerShare && !flushPre) continue;
         const accelOk = s.olderNet <= 0 ? s.newerNet > 0 : s.newerNet >= s.olderNet * p.accel;
         const rqGrowth = s.rqStart > 0.5 ? s.rqNow / s.rqStart - 1 : 0;
         const young = slot - c.createdSlot <= p.maxAge;
@@ -657,13 +699,19 @@ export function createStrategy(p: Params) {
         const wave =
           c.sawPullback && c.hiPrice > 0 && s.priceNow >= c.hiPrice * p.reclaim &&
           short.net >= p.waveMinNetSol && short.buyers >= 4 && up <= p.maxUp;
-        if (!momentum && !dip && !wave) continue;
-        const score = s.net + short.net * 1.5 + s.buyers * 0.15 + (wave ? 1.2 : 0) + (dip ? 0.8 : 0);
-        cands.push({ mint: c.mint, score, wave, price: s.priceNow, rq });
+        // Flush: a real run (hiRq) flushed deep, then broad buyers surge back.
+        const flush =
+          c.flushLow > 0 && c.hiRq >= p.flushMinHiRq && slot - c.createdSlot <= p.flushMaxAge &&
+          s.priceNow >= c.flushLow * p.flushBounce && s.priceNow <= c.hiPrice * 0.85 &&
+          short.net >= p.flushMinNetSol && short.buyers >= p.flushMinBuyers && short.maxShare <= 0.4;
+        if (!momentum && !dip && !wave && !flush) continue;
+        const score = s.net + short.net * 1.5 + s.buyers * 0.15 + (wave ? 1.2 : 0) + (dip ? 0.8 : 0) + (flush ? 1.6 : 0);
+        cands.push({ mint: c.mint, score, wave: wave || flush, price: s.priceNow, rq });
       }
       cands.sort((a, b) => b.score - a.score || (a.mint < b.mint ? -1 : 1));
+      const effMaxMain = roundTripped.size < 24 ? Math.min(p.maxMain, 3) : p.maxMain;
       for (const cand of cands) {
-        if (mainOpen >= p.maxMain) break;
+        if (mainOpen >= effMaxMain) break;
         if (state.committedPositionCount() >= caps.max_open_positions) break;
         const cap = state.maxBuyLamports(cand.mint);
         const stake = Math.min(p.stakeCap, Math.max(p.stakeBase, p.stakeBase + cand.rq * p.stakePerRq)) * (cand.wave ? p.waveStakeMul : 1) * ddScale * (lateTaper ? 0.5 : 1);
@@ -687,6 +735,25 @@ export function createStrategy(p: Params) {
     // 4) Guardrail probes: keep round-tripped coins on pace for the bar.
     const paceTarget = Math.ceil(p.targetCoins * Math.min(1, elapsed / p.paceSecs));
     const have = roundTripped.size + [...positions.values()].filter((x) => x.probe).length;
+    if (have < paceTarget && state.committedPositionCount() >= caps.max_open_positions) {
+      // Free a slot for the probe by cutting the weakest non-probe position
+      // that is not riding a graduation (value below cost, reserve below 50).
+      let weakest: { mint: Pubkey; ratio: number } | null = null;
+      for (const [mint, pos] of positions.entries()) {
+        if (pos.probe || pos.exiting) continue;
+        const h = state.positions.get(mint);
+        const curve = state.curves.get(mint);
+        if (h === undefined || curve === undefined) continue;
+        const rq = Number(curve.real_quote_reserves) / SOL;
+        if (rq >= 50) continue;
+        const cost = Number(h.cost_lamports) / SOL;
+        if (cost <= 0) continue;
+        const ratio = closeValueSol(state, mint) / cost;
+        if (ratio >= 1.3) continue;
+        if (weakest === null || ratio < weakest.ratio) weakest = { mint, ratio };
+      }
+      if (weakest !== null) sellAll(weakest.mint);
+    }
     if (have < paceTarget && state.committedPositionCount() < caps.max_open_positions) {
       let best: { mint: Pubkey; rq: number; price: number } | null = null;
       for (const c of coins.values()) {
