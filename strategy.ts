@@ -57,6 +57,13 @@ export interface Params {
   maxRqSol: number;
   /** Slots since the CreateEvent before a first entry is allowed. */
   minAge: number;
+  /** Oldest age for a fresh-momentum entry (second-wave entries may be older). */
+  maxAge: number;
+  /** Real SOL reserve growth over the window required for momentum entries. */
+  minRqGrowth: number;
+  /** Dip entry: price this far below the window high, [dipMin, dipMax]. */
+  dipMin: number;
+  dipMax: number;
   /** Sell SOL over the window divided by buy SOL, at most. */
   maxSellRatio: number;
   /** First buy of a position, SOL. */
@@ -102,6 +109,10 @@ export interface Params {
   /** Drawdown governor: halve stakes past ddHalf, stop entries past ddStop. */
   ddHalf: number;
   ddStop: number;
+  /** Between ddStop and ddHardStop, trade at this stake scale instead of stopping. */
+  ddResumeScale: number;
+  /** Hard stop: no new entries past this drawdown. */
+  ddHardStop: number;
   /** Flatten everything past this drawdown. */
   ddFlatten: number;
   /** Guardrail pacing: round-tripped coins to reach by paceSecs of block time. */
@@ -113,57 +124,69 @@ export interface Params {
   probeMinTrades: number;
   /** Assumed window length in seconds, for the end-of-window taper. */
   windowSecs: number;
+  /** Launch-flood regime: more creates than this in 600 slots raises the entry bar. */
+  floodCreates: number;
+  /** Entry-bar multiplier while flooding (applied to minNetSol and buyers). */
+  floodMul: number;
 }
 
 export const DEFAULT_PARAMS: Params = {
-  window: 40,
+  window: 20,
   shortWindow: 15,
-  minNetSol: 0.8,
-  minBuyers: 5,
-  maxBuyerShare: 0.45,
-  minUp: 0.04,
+  minNetSol: 1.6,
+  minBuyers: 11,
+  maxBuyerShare: 0.35,
+  minUp: 0.12,
   maxUp: 1.2,
   nearHigh: 0.92,
-  accel: 0.9,
+  accel: 1.1,
   pullback: 0.1,
   reclaim: 0.97,
-  waveMinNetSol: 0.4,
+  waveMinNetSol: 0.5,
   waveStakeMul: 1.4,
-  minRqSol: 2.5,
+  minRqSol: 4,
   maxRqSol: 70,
   minAge: 8,
-  maxSellRatio: 0.5,
-  initialSol: 0.09,
-  addSol: 0.07,
-  addStep: 0.06,
-  stakeBase: 0.3,
-  stakePerRq: 0.015,
-  stakeCap: 1.1,
+  maxAge: 1500,
+  minRqGrowth: 0.2,
+  dipMin: 0.08,
+  dipMax: 0.3,
+  maxSellRatio: 0.4,
+  initialSol: 0.2,
+  addSol: 0.15,
+  addStep: 0.02,
+  stakeBase: 0.5,
+  stakePerRq: 0.02,
+  stakeCap: 1.5,
   minBuySol: 0.02,
-  buySlipBps: 400,
-  stopLoss: 0.2,
-  tpGain: 0.7,
-  tpPart: 0.4,
-  trailArm: 0.35,
-  trail: 0.24,
+  buySlipBps: 200,
+  stopLoss: 0.15,
+  tpGain: 0.8,
+  tpPart: 0.7,
+  trailArm: 0.6,
+  trail: 0.25,
   fadeNetSol: 0.35,
   bigSellShare: 0.1,
   creatorSellSol: 0.05,
-  maxHold: 3500,
-  staleSlots: 700,
+  maxHold: 12000,
+  staleSlots: 1200,
   cooldown: 200,
   maxEntries: 3,
   maxMain: 4,
   maxExposureSol: 5.0,
-  ddHalf: 0.1,
-  ddStop: 0.18,
+  ddHalf: 0.025,
+  ddStop: 0.05,
+  ddResumeScale: 0,
+  ddHardStop: 0.05,
   ddFlatten: 0.28,
-  targetCoins: 26,
+  targetCoins: 30,
   paceSecs: 18000,
   probeSol: 0.012,
   probeMinRqSol: 15,
   probeMinTrades: 40,
   windowSecs: 21600,
+  floodCreates: 18,
+  floodMul: 1.5,
 };
 
 const SOL = 1e9;
@@ -175,6 +198,7 @@ interface TapeEntry {
   sol: number;
   user: string;
   price: number;
+  rq: number;
 }
 
 interface Coin {
@@ -201,6 +225,8 @@ interface Pos {
   peakValue: number;
   tpDone: boolean;
   probe: boolean;
+  /** A full-exit sell is in flight; cleared if that sell fails or is rejected. */
+  exiting: boolean;
 }
 
 interface WindowStats {
@@ -215,6 +241,8 @@ interface WindowStats {
   olderNet: number;
   newerNet: number;
   bigSell: number;
+  rqStart: number;
+  rqNow: number;
 }
 
 export function createStrategy(p: Params) {
@@ -227,6 +255,7 @@ export function createStrategy(p: Params) {
   let firstTs = -1;
   let lastTs = -1;
   let peakEquity = 0;
+  const createSlots: number[] = [];
 
   function priceOf(vq: bigint, vt: bigint): number {
     if (vt <= 0n) return 0;
@@ -266,13 +295,19 @@ export function createStrategy(p: Params) {
     let priceStart = 0;
     let priceHigh = 0;
     let priceNow = 0;
+    let rqStart = 0;
+    let rqNow = 0;
     const perBuyer = new Map<string, number>();
     const mid = slot - span / 2;
     for (const t of c.tape) {
       if (t.slot < from) continue;
-      if (priceStart === 0) priceStart = t.price;
+      if (priceStart === 0) {
+        priceStart = t.price;
+        rqStart = t.rq;
+      }
       if (t.price > priceHigh) priceHigh = t.price;
       priceNow = t.price;
+      rqNow = t.rq;
       const signed = t.buy ? t.sol : -t.sol;
       net += signed;
       if (t.slot < mid) olderNet += signed;
@@ -292,7 +327,7 @@ export function createStrategy(p: Params) {
         if (s > maxShare) maxShare = s;
       }
     }
-    return { net, buySol, sellSol, buyers: perBuyer.size, maxShare, priceStart, priceHigh, priceNow, olderNet, newerNet, bigSell };
+    return { net, buySol, sellSol, buyers: perBuyer.size, maxShare, priceStart, priceHigh, priceNow, olderNet, newerNet, bigSell, rqStart, rqNow };
   }
 
   function closeValueSol(state: BotState, mint: Pubkey): number {
@@ -315,7 +350,15 @@ export function createStrategy(p: Params) {
     for (const f of batch.fills) {
       const meta = pendingMeta.get(f.client_id);
       if (meta !== undefined) pendingMeta.delete(f.client_id);
-      if (f.status !== 'filled') continue;
+      if (f.status !== 'filled') {
+        // A failed or rejected exit must not orphan the position: clear the
+        // exiting flag so the exit logic retries on a later batch.
+        if (f.side === 'sell') {
+          const pos = positions.get(f.mint);
+          if (pos !== undefined) pos.exiting = false;
+        }
+        continue;
+      }
       if (f.side === 'buy') {
         boughtMints.add(f.mint);
         const spent = Number(f.quote_lamports) / SOL;
@@ -330,6 +373,7 @@ export function createStrategy(p: Params) {
             peakValue: spent,
             tpDone: false,
             probe: meta?.probe ?? false,
+            exiting: false,
           });
         } else {
           existing.spentSol += spent;
@@ -340,13 +384,20 @@ export function createStrategy(p: Params) {
         roundTripped.add(f.mint);
       }
     }
+    // Elapsed block time is anchored on the first batch's newest timestamp,
+    // so a stray old event can never make the run look hours old at birth.
+    let batchMaxTs = -1;
     for (const e of batch.events) {
       const ts = Number(e.timestamp);
-      if (Number.isFinite(ts) && ts > 0) {
-        if (firstTs < 0) firstTs = ts;
-        if (ts > lastTs) lastTs = ts;
-      }
+      if (Number.isFinite(ts) && ts > batchMaxTs) batchMaxTs = ts;
+    }
+    if (batchMaxTs > 0) {
+      if (firstTs < 0) firstTs = batchMaxTs;
+      if (batchMaxTs > lastTs) lastTs = batchMaxTs;
+    }
+    for (const e of batch.events) {
       if (e.event === 'CreateEvent') {
+        createSlots.push(e.slot);
         const c = coinFor(e.mint, e.slot);
         c.createdSlot = e.slot;
         c.creator = e.creator;
@@ -357,7 +408,7 @@ export function createStrategy(p: Params) {
         if (c.creator === '') c.creator = e.creator;
         const price = priceOf(BigInt(e.virtual_quote_reserves), BigInt(e.virtual_token_reserves));
         const sol = Number(e.quote_amount) / SOL;
-        c.tape.push({ slot: e.slot, buy: e.is_buy, sol, user: e.user, price });
+        c.tape.push({ slot: e.slot, buy: e.is_buy, sol, user: e.user, price, rq: Number(e.real_quote_reserves) / SOL });
         if (c.tape.length > 600) c.tape.splice(0, c.tape.length - 600);
         c.trades += 1;
         c.lastTradeSlot = e.slot;
@@ -372,6 +423,40 @@ export function createStrategy(p: Params) {
     // Drop positions the account no longer holds (closed by us or the replay).
     for (const mint of [...positions.keys()]) {
       if (!state.positions.has(mint)) positions.delete(mint);
+    }
+    // An exiting position whose sell is no longer pending (it filled, but
+    // another buy landed in the meantime and the mint is still held) must
+    // rejoin the exit logic instead of waiting for a fill that already came.
+    for (const [mint, pos] of positions.entries()) {
+      if (!pos.exiting) continue;
+      let sellPending = false;
+      for (const pend of state.pending.values()) {
+        if (pend.order.side === 'sell' && pend.order.mint === mint) sellPending = true;
+      }
+      if (!sellPending && state.positions.has(mint)) {
+        pos.exiting = false;
+        pos.tpDone = false;
+        const h = state.positions.get(mint);
+        if (h !== undefined) pos.peakValue = Math.max(pos.peakValue, Number(h.cost_lamports) / SOL);
+      }
+    }
+    // Re-adopt any holding the account shows but our map lost (for example a
+    // buy fill whose metadata was missed): an unmanaged holding must never
+    // sit outside the exit logic.
+    for (const [mint, h] of state.positions.entries()) {
+      if (!positions.has(mint)) {
+        positions.set(mint, {
+          entrySlot: state.slot,
+          lastBuySlot: state.slot,
+          lastBuyPrice: 0,
+          spentSol: Number(h.cost_lamports) / SOL,
+          stakeTarget: Number(h.cost_lamports) / SOL,
+          peakValue: Number(h.cost_lamports) / SOL,
+          tpDone: false,
+          probe: false,
+          exiting: false,
+        });
+      }
     }
     // Prune long-dead coins we do not hold, to bound memory on long windows.
     if (batch.seq % 200 === 0) {
@@ -398,7 +483,7 @@ export function createStrategy(p: Params) {
     const eq = equitySol(state);
     if (eq > peakEquity) peakEquity = eq;
     const dd = peakEquity > 0 ? 1 - eq / peakEquity : 0;
-    const ddScale = dd > p.ddStop ? 0 : dd > p.ddHalf ? 0.5 : 1;
+    const ddScale = dd > p.ddHardStop ? 0 : dd > p.ddStop ? p.ddResumeScale : dd > p.ddHalf ? 0.6 : 1;
 
     const send = (o: OrderInput, meta?: { mint: Pubkey; price: number; probe: boolean; stakeTarget: number }): boolean => {
       if (orders.length >= caps.max_orders_per_batch) return false;
@@ -411,19 +496,31 @@ export function createStrategy(p: Params) {
       return true;
     };
 
+    const pendingSellTokens = (mint: Pubkey): bigint => {
+      let n = 0n;
+      for (const pend of state.pending.values()) {
+        if (pend.order.side === 'sell' && pend.order.mint === mint) n += BigInt(pend.order.token_amount);
+      }
+      return n;
+    };
+
     const sellAll = (mint: Pubkey): void => {
       const h = state.positions.get(mint);
       if (h === undefined || h.token_amount <= 0n) return;
-      send({ side: 'sell', mint, token_amount: h.token_amount, max_slippage_bps: 10000 });
-      positions.delete(mint);
-      const c = coins.get(mint);
-      if (c !== undefined) c.cooldownUntil = slot + p.cooldown;
+      const amount = h.token_amount - pendingSellTokens(mint);
+      if (amount <= 0n) return;
+      if (send({ side: 'sell', mint, token_amount: amount, max_slippage_bps: 10000 })) {
+        const pos = positions.get(mint);
+        if (pos !== undefined) pos.exiting = true;
+        const c = coins.get(mint);
+        if (c !== undefined) c.cooldownUntil = slot + p.cooldown;
+      }
     };
 
     // 1) Exits first: they free position slots and cash for everything else.
     for (const [mint, pos] of [...positions.entries()]) {
       const h = state.positions.get(mint);
-      if (h === undefined) continue;
+      if (h === undefined || pos.exiting) continue;
       const c = coins.get(mint);
       const value = closeValueSol(state, mint);
       const cost = Number(h.cost_lamports) / SOL;
@@ -445,8 +542,9 @@ export function createStrategy(p: Params) {
         continue;
       }
       if (!pos.tpDone && cost > 0 && value >= cost * (1 + p.tpGain)) {
-        const part = (h.token_amount * BigInt(Math.round(p.tpPart * 1000))) / 1000n;
-        if (part > 0n && part < h.token_amount) {
+        const freeTokens = h.token_amount - pendingSellTokens(mint);
+        const part = (freeTokens * BigInt(Math.round(p.tpPart * 1000))) / 1000n;
+        if (part > 0n && part < freeTokens) {
           send({ side: 'sell', mint, token_amount: part, max_slippage_bps: 10000 });
           pos.tpDone = true;
           pos.peakValue = value;
@@ -461,11 +559,11 @@ export function createStrategy(p: Params) {
         const short = stats(c, slot, p.shortWindow);
         const curve = state.curves.get(mint);
         const rq = curve === undefined ? 0 : Number(curve.real_quote_reserves) / SOL;
-        if (short.net < -p.fadeNetSol && value < cost * 1.15) {
+        if (slot - pos.entrySlot >= 20 && short.net < -p.fadeNetSol && value < cost * 0.98) {
           sellAll(mint);
           continue;
         }
-        if (rq > 0 && short.bigSell >= rq * p.bigSellShare && value < cost * 1.1) {
+        if (slot - pos.entrySlot >= 20 && rq > 0 && short.bigSell >= rq * p.bigSellShare && value < cost * 1.05) {
           sellAll(mint);
           continue;
         }
@@ -519,10 +617,18 @@ export function createStrategy(p: Params) {
         const h = state.positions.get(mint);
         if (h !== undefined) exposure += Number(h.cost_lamports) / SOL;
       }
+      while (createSlots.length > 0 && createSlots[0] < slot - 6000) createSlots.shift();
+      const flooding = createSlots.length > p.floodCreates;
+      const barNet = flooding ? p.minNetSol * p.floodMul : p.minNetSol;
+      const barBuyers = flooding ? Math.ceil(p.minBuyers * p.floodMul) : p.minBuyers;
       interface Cand { mint: Pubkey; score: number; wave: boolean; price: number; rq: number }
+      const pendingBuys = new Set<Pubkey>();
+      for (const pend of state.pending.values()) {
+        if (pend.order.side === 'buy') pendingBuys.add(pend.order.mint);
+      }
       const cands: Cand[] = [];
       for (const c of coins.values()) {
-        if (positions.has(c.mint)) continue;
+        if (positions.has(c.mint) || pendingBuys.has(c.mint)) continue;
         if (c.entries >= p.maxEntries) continue;
         if (slot < c.cooldownUntil) continue;
         if (slot - c.createdSlot < p.minAge) continue;
@@ -538,15 +644,21 @@ export function createStrategy(p: Params) {
         if (sellRatio > p.maxSellRatio) continue;
         if (s.maxShare > p.maxBuyerShare) continue;
         const accelOk = s.olderNet <= 0 ? s.newerNet > 0 : s.newerNet >= s.olderNet * p.accel;
+        const rqGrowth = s.rqStart > 0.5 ? s.rqNow / s.rqStart - 1 : 0;
+        const young = slot - c.createdSlot <= p.maxAge;
         const momentum =
-          s.net >= p.minNetSol && s.buyers >= p.minBuyers && up >= p.minUp && up <= p.maxUp &&
-          s.priceHigh > 0 && s.priceNow >= s.priceHigh * p.nearHigh && accelOk;
+          young && s.net >= barNet && s.buyers >= barBuyers && up >= p.minUp && up <= p.maxUp &&
+          s.priceHigh > 0 && s.priceNow >= s.priceHigh * p.nearHigh && accelOk && rqGrowth >= p.minRqGrowth;
         const short = stats(c, slot, p.shortWindow);
+        const dip =
+          young && up >= 0.1 && s.priceHigh > 0 &&
+          s.priceNow <= s.priceHigh * (1 - p.dipMin) && s.priceNow >= s.priceHigh * (1 - p.dipMax) &&
+          s.net >= 0.5 && s.buyers >= 6 && short.net >= 0.2 && rqGrowth >= 0.1;
         const wave =
           c.sawPullback && c.hiPrice > 0 && s.priceNow >= c.hiPrice * p.reclaim &&
           short.net >= p.waveMinNetSol && short.buyers >= 4 && up <= p.maxUp;
-        if (!momentum && !wave) continue;
-        const score = s.net + short.net * 1.5 + s.buyers * 0.15 + (wave ? 1.2 : 0);
+        if (!momentum && !dip && !wave) continue;
+        const score = s.net + short.net * 1.5 + s.buyers * 0.15 + (wave ? 1.2 : 0) + (dip ? 0.8 : 0);
         cands.push({ mint: c.mint, score, wave, price: s.priceNow, rq });
       }
       cands.sort((a, b) => b.score - a.score || (a.mint < b.mint ? -1 : 1));
